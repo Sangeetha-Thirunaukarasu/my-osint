@@ -314,6 +314,60 @@ class IdentityWebSearchTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(recovered["url"], "https://www.linkedin.com/in/ada-example")
 
+    def test_search_falls_back_when_first_engine_is_blocked(self):
+        calls = []
+
+        class FakeDDGS:
+            def __init__(self, timeout):
+                self.timeout = timeout
+
+            def text(self, query, max_results, backend):
+                calls.append(backend)
+                if backend == "yahoo":
+                    raise main.DDGSException("blocked")
+                if backend == "google":
+                    return [{
+                        "href": "https://www.linkedin.com/in/ada-example",
+                        "title": "Ada Example - Example Labs | LinkedIn",
+                        "body": "Public headline from the indexed profile.",
+                    }]
+                return []
+
+        with patch.object(main, "DDGS", FakeDDGS):
+            rows = main._ddgs_text('site:linkedin.com/in "Ada Example"', max_results=8, timeout=15)
+            profile = main._sync_linkedin_by_name(
+                [{"name": "Ada Example", "matched_by": "github_name"}]
+            )
+
+        self.assertEqual(calls[0], "yahoo")
+        self.assertIn("google", calls)
+        self.assertEqual(rows[0]["href"], "https://www.linkedin.com/in/ada-example")
+        self.assertEqual(profile["url"], "https://www.linkedin.com/in/ada-example")
+        self.assertEqual(profile["matched_by"], "github_name")
+
+    def test_linkedin_can_match_a_known_username_slug(self):
+        class FakeDDGS:
+            def __init__(self, timeout):
+                self.timeout = timeout
+
+            def text(self, query, max_results, backend):
+                if "adaexample" in query.replace("-", "").lower() or "ada-example" in query.lower():
+                    return [{
+                        "href": "https://www.linkedin.com/in/adaexample",
+                        "title": "Ada Example | LinkedIn",
+                        "body": "Public profile",
+                    }]
+                return []
+
+        with patch.object(main, "DDGS", FakeDDGS):
+            profile = main._sync_linkedin_by_name(
+                [{"name": "Ada Example", "matched_by": "github_name"}],
+                ["ada-example"],
+            )
+
+        self.assertEqual(profile["url"], "https://www.linkedin.com/in/adaexample")
+        self.assertEqual(profile["matched_by"], "username")
+
     def test_linkedin_profile_can_be_built_from_name_candidate_mentions(self):
         mentions = [
             {
@@ -457,6 +511,23 @@ class IdentityWebSearchTests(unittest.IsolatedAsyncioTestCase):
         )
         generic = {"fetched": True, "title": "X", "summary": None, "final_url": "https://x.com/thirusan21"}
         self.assertFalse(main._profile_text_matches_username("missing-user", generic))
+        tiktok_generic = {
+            "fetched": True,
+            "title": "TikTok - Make Your Day",
+            "summary": None,
+            "final_url": "https://www.tiktok.com/@thirusan21",
+        }
+        self.assertTrue(main._is_generic_profile_title(tiktok_generic["title"]))
+        self.assertFalse(main._profile_text_matches_username("thirusan21", tiktok_generic))
+        self.assertFalse(
+            main._keep_public_social_profile({
+                "platform": "tiktok",
+                "url": tiktok_generic["final_url"],
+                "username": "thirusan21",
+                "title": "TikTok - Make Your Day",
+                "public_page": tiktok_generic,
+            })
+        )
         self.assertIsNone(main._drop_generic_bio("Share your videos with friends, family and the world"))
         self.assertEqual(main._drop_generic_bio("6 Followers, 14 Following"), "6 Followers, 14 Following")
 
@@ -469,6 +540,13 @@ class IdentityWebSearchTests(unittest.IsolatedAsyncioTestCase):
                     "summary": "12 Followers - Ada Example (@ada-example) on Instagram: \"Builder\"",
                     "final_url": url,
                     "image_url": "https://images.example/ada.jpg",
+                }
+            if "tiktok.com/@ada-example" in url:
+                return {
+                    "fetched": True,
+                    "title": "TikTok - Make Your Day",
+                    "summary": None,
+                    "final_url": url,
                 }
             return {"fetched": True, "title": "X", "summary": None, "final_url": url}
 

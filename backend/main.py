@@ -567,6 +567,34 @@ def _clean_indexed_snippet(snippet: Optional[str]) -> str:
 def _compact_identity(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
 
+SEARCH_BACKENDS = ("yahoo", "google", "duckduckgo", "brave")
+
+def _usable_search_rows(rows: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    usable: List[Dict[str, Any]] = []
+    for row in rows or []:
+        url = (row.get("href") or row.get("url") or "").strip()
+        if url.startswith("http://") or url.startswith("https://"):
+            usable.append(row)
+    return usable
+
+def _ddgs_text(query: str, max_results: int = 8, timeout: int = 12) -> List[Dict[str, Any]]:
+    """Search public indexes. Cloud hosts often block one engine, so try backups."""
+    for index, backend in enumerate(SEARCH_BACKENDS):
+        backend_timeout = timeout if index == 0 else min(timeout, 8)
+        try:
+            rows = DDGS(timeout=backend_timeout).text(query, max_results=max_results, backend=backend)
+        except DDGSException as exc:
+            if "No results found" not in str(exc):
+                log.warning("Public search failed on %s: %s", backend, type(exc).__name__)
+            continue
+        except Exception as exc:
+            log.warning("Public search failed on %s: %s", backend, type(exc).__name__)
+            continue
+        usable = _usable_search_rows(rows)
+        if usable:
+            return usable
+    return []
+
 PROFILE_URLS = {
     "linkedin": re.compile(r"https?://(?:[\w-]+\.)?linkedin\.com/in/[\w%\-]+/?", re.I),
     "reddit": re.compile(r"https?://(?:www\.)?reddit\.com/(?:user|u)/[\w\-]+/?", re.I),
@@ -715,14 +743,8 @@ def _sync_identity_search(
     mentions: List[Dict[str, Any]] = []
     seen: set[str] = set()
     for search in searches:
-        try:
-            rows = DDGS(timeout=12).text(search["query"], max_results=6, backend="yahoo")
-        except DDGSException as exc:
-            if "No results found" not in str(exc):
-                log.warning("Identity search failed: %s", type(exc).__name__)
-            continue
-        except Exception as exc:
-            log.warning("Identity search failed: %s", type(exc).__name__)
+        rows = _ddgs_text(search["query"], max_results=6, timeout=12)
+        if not rows:
             continue
         for row in rows:
             url = (row.get("href") or row.get("url") or "").strip()
@@ -798,19 +820,14 @@ async def collect_identity_mentions(
 
 def _sync_web_search(email: str) -> Dict[str, Any]:
     """Quoted email search. Unquoted queries match the mail provider and return login pages."""
-    try:
-        rows = DDGS(timeout=15).text(f'"{email}"', max_results=10, backend="yahoo")
-    except DDGSException as exc:
-        if "No results found" in str(exc):
-            return {
-                "source": "yahoo",
-                "status": "empty",
-                "results": [],
-                "note": "No public page contained this exact email.",
-            }
-        return {"source": "yahoo", "status": "error", "results": [], "error": str(exc)}
-    except Exception as exc:
-        return {"source": "yahoo", "status": "error", "results": [], "error": repr(exc)}
+    rows = _ddgs_text(f'"{email}"', max_results=10, timeout=15)
+    if not rows:
+        return {
+            "source": "public-search",
+            "status": "empty",
+            "results": [],
+            "note": "No public page contained this exact email.",
+        }
 
     mentions = _rows_to_mentions(rows, email)
     if not mentions:
@@ -837,18 +854,12 @@ def _sync_google_maps_mentions(
     mentions: List[Dict[str, Any]] = []
     seen: set[str] = set()
     for search in searches:
-        try:
-            rows = DDGS(timeout=12).text(
-                f'"{search["term"]}" site:google.com/maps',
-                max_results=5,
-                backend="yahoo",
-            )
-        except DDGSException as exc:
-            if "No results found" not in str(exc):
-                log.warning("Google Maps public search failed: %s", type(exc).__name__)
-            continue
-        except Exception as exc:
-            log.warning("Google Maps public search failed: %s", type(exc).__name__)
+        rows = _ddgs_text(
+            f'"{search["term"]}" site:google.com/maps',
+            max_results=5,
+            timeout=12,
+        )
+        if not rows:
             continue
         for row in rows:
             url = (row.get("href") or row.get("url") or "").strip()
@@ -953,7 +964,12 @@ PUBLIC_PROFILE_SITES = (
 GENERIC_PROFILE_TITLES = {
     "x", "twitter", "instagram", "facebook", "pinterest", "tiktok",
     "youtube", "medium", "gitlab", "huggingface", "reddit", "about.me",
+    "tiktok - make your day", "make your day",
 }
+GENERIC_PROFILE_TITLE_PHRASES = (
+    "make your day",
+    "tiktok - make your day",
+)
 GENERIC_PROFILE_BIOS = (
     "share your videos with friends, family and the world",
     "the world's biggest collection of ideas",
@@ -978,12 +994,46 @@ def _drop_generic_bio(summary: Optional[str]) -> Optional[str]:
         return None
     return value
 
+def _is_generic_profile_title(title: Optional[str]) -> bool:
+    raw = re.sub(r"\s+", " ", (title or "")).strip().lower()
+    cleaned = _clean_public_profile_title(title).lower()
+    if not cleaned or raw in GENERIC_PROFILE_TITLES or cleaned in GENERIC_PROFILE_TITLES:
+        return True
+    return any(phrase in raw or phrase in cleaned for phrase in GENERIC_PROFILE_TITLE_PHRASES)
+
 def _profile_text_matches_username(username: str, page: Dict[str, Any]) -> bool:
-    haystack = f"{page.get('title') or ''} {page.get('summary') or ''} {page.get('final_url') or ''}"
+    details = page.get("details") or {}
+    haystack = " ".join(
+        str(part or "")
+        for part in (
+            page.get("title"),
+            page.get("summary"),
+            details.get("full_name"),
+            details.get("username"),
+        )
+    )
     if username.lower() in haystack.lower():
         return True
     compact_username = _compact_identity(username)
     return len(compact_username) >= 5 and compact_username in _compact_identity(haystack)
+
+def _keep_public_social_profile(profile: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(profile, dict) or not profile.get("url"):
+        return False
+    title = profile.get("title") or (profile.get("public_page") or {}).get("title")
+    if _is_generic_profile_title(title):
+        return False
+    username = profile.get("username")
+    if not username:
+        return True
+    return _profile_text_matches_username(
+        username,
+        {
+            "title": profile.get("title") or (profile.get("public_page") or {}).get("title"),
+            "summary": profile.get("bio") or profile.get("snippet") or (profile.get("public_page") or {}).get("summary"),
+            "details": profile.get("details") or {},
+        },
+    )
 
 def _clean_public_profile_title(title: Optional[str]) -> str:
     value = re.sub(r"\s+", " ", (title or "")).strip()
@@ -1021,7 +1071,7 @@ async def _probe_public_profile(
     if not page.get("fetched"):
         return None
     title = _clean_public_profile_title(page.get("title"))
-    if not title or title.lower() in GENERIC_PROFILE_TITLES:
+    if _is_generic_profile_title(page.get("title")) or not title:
         return None
     if not _profile_text_matches_username(username, page):
         return None
@@ -1094,6 +1144,8 @@ async def collect_public_social_profiles(
         key = f"{profile['platform']}:{_compact_identity(profile.get('username') or '')}"
         if key in seen_urls:
             continue
+        if not _keep_public_social_profile(profile):
+            continue
         seen_urls.add(key)
         profiles.append(profile)
     return profiles
@@ -1106,7 +1158,8 @@ async def enrich_cached_social_profiles(profiles: List[Dict[str, Any]]) -> List[
                 continue
             page = await read_public_page(client, profile["url"], profile.get("platform"))
             if not page.get("fetched"):
-                enriched.append(profile)
+                if _keep_public_social_profile(profile):
+                    enriched.append(profile)
                 continue
             details = page.get("details") or {}
             bio = details.get("about") or _clean_public_profile_bio(
@@ -1122,7 +1175,8 @@ async def enrich_cached_social_profiles(profiles: List[Dict[str, Any]]) -> List[
                 "avatar_url": details.get("avatar_url") or page.get("image_url") or profile.get("avatar_url"),
                 "public_page": {key: value for key, value in page.items() if key != "details"},
             }
-            enriched.append(updated)
+            if _keep_public_social_profile(updated):
+                enriched.append(updated)
     return enriched
 
 async def _huggingface_overview(
@@ -1268,19 +1322,9 @@ def _sync_public_posts(
     for search in searches:
         if len(posts[search["network"]]) >= 5:
             continue
-        try:
-            rows = DDGS(timeout=12).text(search["query"], max_results=6, backend="yahoo")
-        except Exception:
-            rows = []
+        rows = _ddgs_text(search["query"], max_results=6, timeout=12)
         if not rows and search["network"] == "linkedin" and full_name:
-            try:
-                rows = DDGS(timeout=12).text(
-                    f'"{full_name}" linkedin post',
-                    max_results=6,
-                    backend="yahoo",
-                )
-            except Exception:
-                rows = []
+            rows = _ddgs_text(f'"{full_name}" linkedin post', max_results=6, timeout=12)
         if not rows:
             continue
         for row in rows:
@@ -1418,55 +1462,78 @@ def _linkedin_name_candidates(
     add(re.sub(r"[._+\-]+", " ", local), "email_local_part")
     return candidates
 
-def _sync_linkedin_by_name(candidates: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
+def _linkedin_slug_matches(
+    slug: str,
+    tokens: List[str],
+    usernames: Optional[List[str]] = None,
+) -> bool:
+    compact_slug = _compact_identity(slug)
+    if tokens and all(token in slug or token in compact_slug for token in tokens):
+        return True
+    for username in usernames or []:
+        compact_username = _compact_identity(username)
+        if len(compact_username) >= 5 and compact_username in compact_slug:
+            return True
+    return False
+
+def _linkedin_from_search_rows(
+    rows: List[Dict[str, Any]],
+    tokens: List[str],
+    matched_name: Optional[str],
+    matched_by: str,
+    usernames: Optional[List[str]] = None,
+) -> Optional[Dict[str, str]]:
+    best: Optional[Dict[str, str]] = None
+    best_rank = -1
+    for index, row in enumerate(rows):
+        url = ((row.get("href") or row.get("url") or "").split("?")[0]).rstrip("/")
+        if not PROFILE_URLS["linkedin"].match(url):
+            continue
+        slug = _linkedin_slug(url)
+        if not _linkedin_slug_matches(slug, tokens, usernames):
+            continue
+        if best is None or index < best_rank:
+            title = (row.get("title") or "").split("|")[0].strip()
+            best = {
+                "url": url,
+                "title": title,
+                "snippet": _clean_indexed_snippet(row.get("body") or ""),
+                "matched_name": matched_name,
+                "matched_by": matched_by,
+            }
+            best_rank = index
+    return best
+
+def _sync_linkedin_by_name(
+    candidates: List[Dict[str, str]],
+    usernames: Optional[List[str]] = None,
+) -> Optional[Dict[str, str]]:
     """LinkedIn does not publish the email. Match a public /in/ URL from the known name."""
+    handles = [item for item in (usernames or []) if item]
     for candidate in candidates:
         tokens = _name_tokens(candidate["name"])
-        rows = []
-        for query in (
-            f'site:linkedin.com/in "{candidate["name"]}"',
-            f'"{candidate["name"]}" linkedin',
-        ):
-            try:
-                rows = DDGS(timeout=15).text(query, max_results=8, backend="yahoo")
-            except Exception:
-                rows = []
-            if not rows:
-                continue
-            matched = False
-            for row in rows:
-                url = ((row.get("href") or row.get("url") or "").split("?")[0]).rstrip("/")
-                if not PROFILE_URLS["linkedin"].match(url):
-                    continue
-                slug = _linkedin_slug(url)
-                if all(token in slug for token in tokens):
-                    matched = True
-                    break
-            if matched:
-                break
-        if not rows:
-            continue
-        best: Optional[Dict[str, str]] = None
-        best_rank = -1
-        for index, row in enumerate(rows):
-            url = ((row.get("href") or row.get("url") or "").split("?")[0]).rstrip("/")
-            if not PROFILE_URLS["linkedin"].match(url):
-                continue
-            slug = _linkedin_slug(url)
-            if any(token not in slug for token in tokens):
-                continue
-            if best is None or index < best_rank:
-                title = (row.get("title") or "").split("|")[0].strip()
-                best = {
-                    "url": url,
-                    "title": title,
-                    "snippet": _clean_indexed_snippet(row.get("body") or ""),
-                    "matched_name": candidate["name"],
-                    "matched_by": candidate["matched_by"],
-                }
-                best_rank = index
-        if best:
-            return best
+        queries = [
+            (f'site:linkedin.com/in "{candidate["name"]}"', candidate["matched_by"]),
+            (f'"{candidate["name"]}" linkedin', candidate["matched_by"]),
+        ]
+        for handle in handles[:3]:
+            queries.append((f'site:linkedin.com/in "{handle}"', "username"))
+        for query, matched_by in queries:
+            rows = _ddgs_text(query, max_results=8, timeout=15)
+            found = _linkedin_from_search_rows(
+                rows,
+                tokens,
+                candidate["name"],
+                matched_by,
+                handles,
+            )
+            if found:
+                return found
+    for handle in handles[:3]:
+        rows = _ddgs_text(f'site:linkedin.com/in "{handle}"', max_results=8, timeout=15)
+        found = _linkedin_from_search_rows(rows, [], handle, "username", [handle])
+        if found:
+            return found
     return None
 
 async def collect_linkedin_by_name(
@@ -1475,9 +1542,10 @@ async def collect_linkedin_by_name(
     gravatar_data: Optional[Dict[str, Any]],
 ) -> Optional[Dict[str, str]]:
     candidates = _linkedin_name_candidates(email, github_data, gravatar_data)
-    if not candidates:
+    usernames = _known_usernames(github_data, None, None, email)
+    if not candidates and not usernames:
         return None
-    return await asyncio.to_thread(_sync_linkedin_by_name, candidates)
+    return await asyncio.to_thread(_sync_linkedin_by_name, candidates, usernames)
 
 def _linkedin_profile_from_mentions(
     mentions: List[Dict[str, Any]],
@@ -1683,9 +1751,8 @@ def _sync_maps_by_name(candidates: List[Dict[str, str]]) -> Optional[Dict[str, s
         if candidate["matched_by"] == "email_local_part":
             continue
         query = f'site:google.com/maps/contrib "{candidate["name"]}"'
-        try:
-            rows = DDGS(timeout=15).text(query, max_results=6, backend="yahoo")
-        except Exception:
+        rows = _ddgs_text(query, max_results=6, timeout=15)
+        if not rows:
             continue
         found = _first_maps_url(rows)
         if found:
@@ -1800,9 +1867,8 @@ def _sync_contrib_reviews(contrib_url: str) -> List[Dict[str, str]]:
     seen: set[str] = set()
 
     for query in (f'site:{domain_and_path}', f'"{domain_and_path}"'):
-        try:
-            rows = DDGS(timeout=12).text(query, max_results=10, backend="yahoo")
-        except Exception:
+        rows = _ddgs_text(query, max_results=10, timeout=12)
+        if not rows:
             continue
         for row in rows:
             url = (row.get("href") or row.get("url") or "").strip()
@@ -1912,9 +1978,8 @@ def _sync_social_by_name(
             if candidate["matched_by"] == "email_local_part"
             else f'site:{site}.com "{candidate["name"]}"'
         )
-        try:
-            rows = DDGS(timeout=15).text(query, max_results=6, backend="yahoo")
-        except Exception:
+        rows = _ddgs_text(query, max_results=6, timeout=15)
+        if not rows:
             continue
 
         for row in rows:
@@ -2232,6 +2297,13 @@ async def search_email(payload: SearchRequest) -> Dict[str, Any]:
                     social.get("bio") or social.get("snippet"),
                 )
                 social["snippet"] = social.get("bio")
+            kept_social = [
+                item for item in profiles.get("social") or []
+                if _keep_public_social_profile(item)
+            ]
+            if kept_social != (profiles.get("social") or []):
+                profiles["social"] = kept_social
+                cache_enriched = True
             for key in ("instagram", "facebook"):
                 social = profiles.get(key)
                 if isinstance(social, dict):
@@ -2283,7 +2355,10 @@ async def search_email(payload: SearchRequest) -> Dict[str, Any]:
                     normalized_email,
                 )
                 if huggingface_profiles:
-                    profiles["social"] = [*social_profiles, *huggingface_profiles]
+                    profiles["social"] = [
+                        item for item in [*social_profiles, *huggingface_profiles]
+                        if _keep_public_social_profile(item)
+                    ]
                     cache_enriched = True
             if isinstance(github_data, dict) and github_data.get("username") and not github_data.get("updated_at"):
                 try:

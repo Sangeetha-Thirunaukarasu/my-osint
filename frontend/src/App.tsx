@@ -277,6 +277,7 @@ function usefulSummary(summary?: string | null): string | null {
     "is on facebook",
     "profile | pinterest",
     "google maps",
+    "make your day",
   ];
   if (generic.some((phrase) => value.includes(phrase))) return null;
   const firstChunk = summary.trim().split(/\.\.\.|…/)[0].replace(/\s+/g, " ").trim();
@@ -318,6 +319,15 @@ function personalBio(platform: string | undefined, summary?: string | null): str
   return usefulSummary(summary);
 }
 
+function isGenericProfileTitle(title?: string | null): boolean {
+  const value = (title || "").trim().toLowerCase();
+  if (!value) return true;
+  if (["x", "twitter", "instagram", "facebook", "pinterest", "tiktok", "youtube", "medium", "gitlab"].includes(value)) {
+    return true;
+  }
+  return value.includes("make your day");
+}
+
 function usefulSocial(profile?: SocialProfile | string | null): SocialProfile | string | null {
   if (!profile) return null;
   if (typeof profile === "string") return profile;
@@ -326,6 +336,8 @@ function usefulSocial(profile?: SocialProfile | string | null): SocialProfile | 
     return null;
   }
   if (!profile.url) return null;
+  const title = profile.title || profile.public_page?.title;
+  if (isGenericProfileTitle(title)) return null;
   const hasProfileText = Boolean(
     profile.title || profile.snippet || profile.bio || profile.public_page?.title || profile.public_page?.summary,
   );
