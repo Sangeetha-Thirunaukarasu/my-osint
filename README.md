@@ -41,6 +41,4 @@ cd backend
 3. Set `GITHUB_TOKEN` in the Render environment settings.
 4. Deploy and open the public `onrender.com` URL.
 
-On Render, FastAPI serves both the API and the built frontend from the same URL. Recent Searches stay in each visitor's browser. Free instances sleep after 15 idle minutes and do not keep the SQLite cache after a restart.
-
-A Docker deploy path can be added later. This first deploy uses Render's native Python runtime.
+On Render, FastAPI serves both the API and the built frontend from the same URL. Recent Searches stay in each visitor's browser. Free instances sleep after 15 idle minutes and do not keep the SQLite cache after a restart
