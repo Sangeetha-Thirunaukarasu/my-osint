@@ -1,0 +1,25 @@
+# Secrets
+backend/.env
+.env
+.env.*
+
+# Python
+backend/venv/
+backend/__pycache__/
+backend/**/*.pyc
+*.pyc
+
+# Local SQLite cache
+backend/osint_cache.db
+*.db
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+
+# Logs and OS/editor files
+*.log
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,12 @@
+beautifulsoup4==4.15.0
+ddgs==9.16.1
+dnspython==2.9.2
+email-validator==2.4.0
+fastapi==0.168.1
+holehe==1.60.3
+httpx==0.29.0
+ImageHash==5.0.3
+Pillow==13.0.0
+pydantic==2.14.4
+python-dotenv==1.2.4
+uvicorn==0.58.0
