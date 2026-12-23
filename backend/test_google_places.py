@@ -368,6 +368,34 @@ class IdentityWebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profile["url"], "https://www.linkedin.com/in/adaexample")
         self.assertEqual(profile["matched_by"], "username")
 
+    def test_linkedin_keeps_searching_when_first_engine_returns_other_people(self):
+        class FakeDDGS:
+            def __init__(self, timeout):
+                self.timeout = timeout
+
+            def text(self, query, max_results, backend):
+                if backend == "yahoo":
+                    return [{
+                        "href": "https://www.linkedin.com/in/someone-else",
+                        "title": "Someone Else | LinkedIn",
+                        "body": "Unrelated public profile",
+                    }]
+                if backend == "google":
+                    return [{
+                        "href": "/url?q=https://www.linkedin.com/in/ada-example",
+                        "title": "Ada Example - Example Labs | LinkedIn",
+                        "body": "See https://www.linkedin.com/in/ada-example for the public profile.",
+                    }]
+                return []
+
+        with patch.object(main, "DDGS", FakeDDGS):
+            profile = main._sync_linkedin_by_name(
+                [{"name": "Ada Example", "matched_by": "github_name"}]
+            )
+
+        self.assertEqual(profile["url"], "https://www.linkedin.com/in/ada-example")
+        self.assertEqual(profile["matched_by"], "github_name")
+
     def test_linkedin_profile_can_be_built_from_name_candidate_mentions(self):
         mentions = [
             {

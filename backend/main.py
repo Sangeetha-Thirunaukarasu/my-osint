@@ -572,25 +572,36 @@ SEARCH_BACKENDS = ("yahoo", "google", "duckduckgo", "brave")
 def _usable_search_rows(rows: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     usable: List[Dict[str, Any]] = []
     for row in rows or []:
-        url = (row.get("href") or row.get("url") or "").strip()
-        if url.startswith("http://") or url.startswith("https://"):
+        blob = " ".join(
+            str(row.get(key) or "")
+            for key in ("href", "url", "title", "body")
+        )
+        if "http://" in blob or "https://" in blob:
             usable.append(row)
     return usable
+
+def _ddgs_backend_rows(
+    query: str,
+    backend: str,
+    max_results: int = 8,
+    timeout: int = 12,
+) -> List[Dict[str, Any]]:
+    try:
+        rows = DDGS(timeout=timeout).text(query, max_results=max_results, backend=backend)
+    except DDGSException as exc:
+        if "No results found" not in str(exc):
+            log.warning("Public search failed on %s: %s", backend, type(exc).__name__)
+        return []
+    except Exception as exc:
+        log.warning("Public search failed on %s: %s", backend, type(exc).__name__)
+        return []
+    return _usable_search_rows(rows)
 
 def _ddgs_text(query: str, max_results: int = 8, timeout: int = 12) -> List[Dict[str, Any]]:
     """Search public indexes. Cloud hosts often block one engine, so try backups."""
     for index, backend in enumerate(SEARCH_BACKENDS):
         backend_timeout = timeout if index == 0 else min(timeout, 8)
-        try:
-            rows = DDGS(timeout=backend_timeout).text(query, max_results=max_results, backend=backend)
-        except DDGSException as exc:
-            if "No results found" not in str(exc):
-                log.warning("Public search failed on %s: %s", backend, type(exc).__name__)
-            continue
-        except Exception as exc:
-            log.warning("Public search failed on %s: %s", backend, type(exc).__name__)
-            continue
-        usable = _usable_search_rows(rows)
+        usable = _ddgs_backend_rows(query, backend, max_results, backend_timeout)
         if usable:
             return usable
     return []
@@ -1476,6 +1487,13 @@ def _linkedin_slug_matches(
             return True
     return False
 
+def _linkedin_url_from_row(row: Dict[str, Any]) -> Optional[str]:
+    for value in (row.get("href"), row.get("url"), row.get("title"), row.get("body")):
+        match = PROFILE_URLS["linkedin"].search(str(value or ""))
+        if match:
+            return match.group(0).split("?")[0].rstrip("/")
+    return None
+
 def _linkedin_from_search_rows(
     rows: List[Dict[str, Any]],
     tokens: List[str],
@@ -1486,8 +1504,8 @@ def _linkedin_from_search_rows(
     best: Optional[Dict[str, str]] = None
     best_rank = -1
     for index, row in enumerate(rows):
-        url = ((row.get("href") or row.get("url") or "").split("?")[0]).rstrip("/")
-        if not PROFILE_URLS["linkedin"].match(url):
+        url = _linkedin_url_from_row(row)
+        if not url:
             continue
         slug = _linkedin_slug(url)
         if not _linkedin_slug_matches(slug, tokens, usernames):
@@ -1518,22 +1536,38 @@ def _sync_linkedin_by_name(
         ]
         for handle in handles[:3]:
             queries.append((f'site:linkedin.com/in "{handle}"', "username"))
+            compact_handle = _compact_identity(handle)
+            if compact_handle and compact_handle != handle.lower():
+                queries.append((f'site:linkedin.com/in "{compact_handle}"', "username"))
         for query, matched_by in queries:
-            rows = _ddgs_text(query, max_results=8, timeout=15)
-            found = _linkedin_from_search_rows(
-                rows,
-                tokens,
-                candidate["name"],
-                matched_by,
-                handles,
-            )
-            if found:
-                return found
+            for index, backend in enumerate(SEARCH_BACKENDS):
+                rows = _ddgs_backend_rows(
+                    query,
+                    backend,
+                    max_results=8,
+                    timeout=15 if index == 0 else 8,
+                )
+                found = _linkedin_from_search_rows(
+                    rows,
+                    tokens,
+                    candidate["name"],
+                    matched_by,
+                    handles,
+                )
+                if found:
+                    return found
     for handle in handles[:3]:
-        rows = _ddgs_text(f'site:linkedin.com/in "{handle}"', max_results=8, timeout=15)
-        found = _linkedin_from_search_rows(rows, [], handle, "username", [handle])
-        if found:
-            return found
+        for query in (f'site:linkedin.com/in "{handle}"', f'site:linkedin.com/in "{_compact_identity(handle)}"'):
+            for index, backend in enumerate(SEARCH_BACKENDS):
+                rows = _ddgs_backend_rows(
+                    query,
+                    backend,
+                    max_results=8,
+                    timeout=15 if index == 0 else 8,
+                )
+                found = _linkedin_from_search_rows(rows, [], handle, "username", [handle])
+                if found:
+                    return found
     return None
 
 async def collect_linkedin_by_name(
