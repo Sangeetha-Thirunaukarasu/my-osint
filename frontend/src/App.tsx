@@ -926,7 +926,17 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: clean, force_refresh: forceRefresh }),
       });
-      const json = await res.json();
+      const raw = await res.text();
+      let json: SearchResponse & { detail?: string };
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        throw new Error(
+          res.status === 429 || raw.trim().startsWith("<")
+            ? "The lookup service returned a web page instead of results. Wait a minute and try again."
+            : "The lookup response was not valid JSON.",
+        );
+      }
       if (!res.ok) throw new Error(json.detail || "Search failed");
       if (requestId !== searchRequestId.current) return;
       if (!json?.domain_intel?.email || !json?.hero) {

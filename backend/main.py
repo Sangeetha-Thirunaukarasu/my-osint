@@ -568,6 +568,8 @@ def _compact_identity(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
 
 SEARCH_BACKENDS = ("yahoo", "google", "duckduckgo", "brave")
+LINKEDIN_SEARCH_BACKENDS = ("yahoo", "google")
+LINKEDIN_SEARCH_BUDGET_SECONDS = 25
 
 def _usable_search_rows(rows: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     usable: List[Dict[str, Any]] = []
@@ -1528,46 +1530,74 @@ def _sync_linkedin_by_name(
 ) -> Optional[Dict[str, str]]:
     """LinkedIn does not publish the email. Match a public /in/ URL from the known name."""
     handles = [item for item in (usernames or []) if item]
+    deadline = time.monotonic() + LINKEDIN_SEARCH_BUDGET_SECONDS
+
+    def search_rows(query: str) -> List[Dict[str, Any]]:
+        for backend in LINKEDIN_SEARCH_BACKENDS:
+            remaining = deadline - time.monotonic()
+            if remaining <= 1:
+                return []
+            rows = _ddgs_backend_rows(
+                query,
+                backend,
+                max_results=8,
+                timeout=max(3, min(8, int(remaining))),
+            )
+            if rows:
+                return rows
+        return []
+
     for candidate in candidates:
         tokens = _name_tokens(candidate["name"])
         queries = [
             (f'site:linkedin.com/in "{candidate["name"]}"', candidate["matched_by"]),
             (f'"{candidate["name"]}" linkedin', candidate["matched_by"]),
         ]
-        for handle in handles[:3]:
-            queries.append((f'site:linkedin.com/in "{handle}"', "username"))
+        for handle in handles[:2]:
             compact_handle = _compact_identity(handle)
-            if compact_handle and compact_handle != handle.lower():
-                queries.append((f'site:linkedin.com/in "{compact_handle}"', "username"))
+            queries.append((f'site:linkedin.com/in "{compact_handle or handle}"', "username"))
         for query, matched_by in queries:
-            for index, backend in enumerate(SEARCH_BACKENDS):
-                rows = _ddgs_backend_rows(
-                    query,
-                    backend,
-                    max_results=8,
-                    timeout=15 if index == 0 else 8,
-                )
-                found = _linkedin_from_search_rows(
-                    rows,
-                    tokens,
-                    candidate["name"],
-                    matched_by,
-                    handles,
-                )
-                if found:
-                    return found
-    for handle in handles[:3]:
-        for query in (f'site:linkedin.com/in "{handle}"', f'site:linkedin.com/in "{_compact_identity(handle)}"'):
-            for index, backend in enumerate(SEARCH_BACKENDS):
-                rows = _ddgs_backend_rows(
-                    query,
-                    backend,
-                    max_results=8,
-                    timeout=15 if index == 0 else 8,
-                )
-                found = _linkedin_from_search_rows(rows, [], handle, "username", [handle])
-                if found:
-                    return found
+            if time.monotonic() >= deadline:
+                return None
+            rows = search_rows(query)
+            found = _linkedin_from_search_rows(
+                rows,
+                tokens,
+                candidate["name"],
+                matched_by,
+                handles,
+            )
+            if found:
+                return found
+            # Keep looking if this engine returned other people's profiles.
+            if rows:
+                for backend in LINKEDIN_SEARCH_BACKENDS[1:]:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 1:
+                        return None
+                    extra = _ddgs_backend_rows(
+                        query,
+                        backend,
+                        max_results=8,
+                        timeout=max(3, min(8, int(remaining))),
+                    )
+                    found = _linkedin_from_search_rows(
+                        extra,
+                        tokens,
+                        candidate["name"],
+                        matched_by,
+                        handles,
+                    )
+                    if found:
+                        return found
+    for handle in handles[:2]:
+        if time.monotonic() >= deadline:
+            return None
+        query = f'site:linkedin.com/in "{_compact_identity(handle) or handle}"'
+        rows = search_rows(query)
+        found = _linkedin_from_search_rows(rows, [], handle, "username", [handle])
+        if found:
+            return found
     return None
 
 async def collect_linkedin_by_name(
@@ -1579,7 +1609,14 @@ async def collect_linkedin_by_name(
     usernames = _known_usernames(github_data, None, None, email)
     if not candidates and not usernames:
         return None
-    return await asyncio.to_thread(_sync_linkedin_by_name, candidates, usernames)
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_sync_linkedin_by_name, candidates, usernames),
+            timeout=LINKEDIN_SEARCH_BUDGET_SECONDS + 5,
+        )
+    except asyncio.TimeoutError:
+        log.warning("LinkedIn public search timed out")
+        return None
 
 def _linkedin_profile_from_mentions(
     mentions: List[Dict[str, Any]],
